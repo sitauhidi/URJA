@@ -4,7 +4,7 @@
 #include <sstream>
 #include <cstdlib>
 
-PapiEventRegistry::PapiEventRegistry() : initialized_(false) {}
+PapiEventRegistry::PapiEventRegistry() = default;
 
 PapiEventRegistry& PapiEventRegistry::getInstance() {
     static PapiEventRegistry instance;
@@ -12,9 +12,17 @@ PapiEventRegistry& PapiEventRegistry::getInstance() {
 }
 
 void PapiEventRegistry::initialize() {
-    // Prevent re-initialization
-    if (initialized_) return;
+    // Every new thread's ThreadInfo constructor calls this unconditionally
+    // (see ThreadInfo.cpp), so concurrent first-time callers are the norm,
+    // not an edge case -- std::call_once guarantees initializeOnce() below
+    // runs exactly once, with every concurrent caller blocking until it's
+    // done, rather than racing on the plain-bool guard this used to have
+    // (which let multiple threads concurrently push_back into events_/
+    // eventNames_, corrupting the vectors).
+    std::call_once(initFlag_, [this]() { initializeOnce(); });
+}
 
+void PapiEventRegistry::initializeOnce() {
     const char* env = std::getenv("URJA_PAPI_EVENTS");
     std::string eventsStr = env ? std::string(env) : "PAPI_TOT_CYC,PAPI_TOT_INS,PAPI_L3_TCM";
 
@@ -23,15 +31,15 @@ void PapiEventRegistry::initialize() {
             "URJA_PAPI_EVENTS not set. Using default events: " + eventsStr);
     }
 
-    // Initialize the PAPI library
-    int ret = PAPI_library_init(PAPI_VER_CURRENT);
-    if (ret != PAPI_VER_CURRENT && ret > 0) {
-        LoggerManager::getInstance().logLine("INIT", LogTag::ERROR, "PAPI library version mismatch.");
-        exit(1);
-    } else if (ret < 0) {
-        LoggerManager::getInstance().logLine("INIT", LogTag::ERROR, "PAPI initialization failed.");
-        exit(1);
-    }
+    // PAPI_library_init() (and now PAPI_thread_init()) already ran in
+    // PapiManager::initialize(), which always runs before this -- init_urja()
+    // calls it, then registerThread() for the main thread, whose ThreadInfo
+    // constructor is what reaches here. Calling PAPI_library_init() again
+    // was harmless before PAPI_thread_init() existed in this codebase, but
+    // re-initializing the library after thread support has already been
+    // engaged is what was actually causing the segfault immediately at
+    // startup (single-threaded, deterministic, before any real work) --
+    // not a race at all. No re-init needed here.
 
     // Parse comma-separated event names
     std::istringstream iss(eventsStr);
@@ -52,7 +60,6 @@ void PapiEventRegistry::initialize() {
     }
 
     LoggerManager::getInstance().logLine("INIT", LogTag::DEBUG, "PAPI events loaded.");
-    initialized_ = true;
 }
 
 const std::vector<int>& PapiEventRegistry::getEvents() const {

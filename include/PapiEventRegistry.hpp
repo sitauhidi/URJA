@@ -3,6 +3,7 @@
 
 #include <vector>
 #include <string>
+#include <mutex>
 
 class PapiEventRegistry {
 public:
@@ -13,9 +14,10 @@ public:
 
 private:
     PapiEventRegistry();
+    void initializeOnce();
     std::vector<int> events_;
     std::vector<std::string> eventNames_;
-    bool initialized_;
+    std::once_flag initFlag_;
 };
 
 #endif

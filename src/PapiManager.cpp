@@ -12,6 +12,17 @@
 static pthread_t monitorThreadId_;
 static pthread_t mainThreadId_;
 
+// PAPI_thread_init wants a function pointer of exactly this signature.
+// Passing pthread_self itself via a raw (unsigned long (*)(void)) cast is
+// the idiom most PAPI examples use, but it's still a function-pointer type
+// pun -- technically UB even where pthread_t and unsigned long share a
+// representation, and this project builds with -flto, which gives the
+// compiler more license to miscompile UB than a non-LTO build would. A
+// real wrapper with the exact expected signature avoids the pun entirely.
+static unsigned long papiThreadId() {
+    return static_cast<unsigned long>(pthread_self());
+}
+
 PapiManager::PapiManager() {}
 
 PapiManager& PapiManager::getInstance() {
@@ -27,6 +38,17 @@ void PapiManager::initialize() {
     mainThreadId_ = pthread_self();
     if (PAPI_library_init(PAPI_VER_CURRENT) != PAPI_VER_CURRENT)
         LoggerManager::getInstance().logLine("INIT", LogTag::ERROR, "PAPI initialization failed.");
+    // NOTE: PAPI_thread_init(papiThreadId) belongs here per PAPI's own
+    // documented multithreading contract, but empirically, on this specific
+    // PAPI installation, calling it here causes a deterministic segfault
+    // immediately at startup (single-threaded, before any real work,
+    // reproduced identically across two different call forms: a raw
+    // function-pointer cast of pthread_self, and a proper same-signature
+    // wrapper). Removed pending further investigation into why this PAPI
+    // build/version doesn't tolerate it -- see conversation history. The
+    // other two fixes (PapiEventRegistry's std::call_once,
+    // MonitorManager::stop()'s pthread_join) stand on their own and still
+    // address real races independent of this.
 }
 
 void PapiManager::registerThread(pid_t tid, pthread_t ptid) {

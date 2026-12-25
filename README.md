@@ -104,6 +104,7 @@ LD_PRELOAD=build/bin/liburja.so /path/to/your_app
     - `naive`: Enables a simple dynamic frequency scaling policy.
     - `trident`: Enables a 3-level dynamic frequency scaling policy.
     - `fsllcm`: Enables the FS-LLCM N-level dynamic frequency scaling policy, linearly mapped from LLC misses per kilo-instruction.
+    - `slbdvfs`: Enables SLB-DVFS, a slowdown-bounded, prefetch-robust, joint core+uncore policy.
 - Example: `export URJA_LOGGER=naive`
 
 ### Logger-Specific Settings
@@ -219,6 +220,114 @@ This policy computes LLC misses per kilo-instruction (MPKI) each interval and li
 - Example: `export URJA_FSLLCM_MAX=100`
 
 > The observation interval is `URJA_INTERVAL_MS`, shared with the other loggers — there is no separate interval setting for this policy.
+
+#### LOGGER: **slbdvfs** (SLB-DVFS Policy)
+
+**SLB-DVFS** (Slowdown-Bounded DVFS) jointly sets core frequency (one whole-node decision) and uncore frequency (one decision per socket). Every interval it predicts the time and power of every candidate setting from a counter-driven time model and a calibrated power model, and picks the one with the lowest predicted energy (or EDP) whose slowdown against the fastest candidate stays within `URJA_SLB_BETA` — unless that beats the hardware default by less than `URJA_SLB_MIN_GAIN`. See `DVFS/literature.md` for the design rationale.
+
+**Time model.** Each socket's cycles are split into three parts, projected to a fixed reference point (`P_0`, highest uncore P-state):
+
+| Part | Counter | Latency model |
+|---|---|---|
+| compute (`cf`) | the rest of the cycles | 1 / core frequency |
+| L3 (`uf`): L3 hits, mesh, on-chip snoops | `URJA_SLB_UNCORE_STALL_EVENT` − `URJA_SLB_STALL_EVENT` | `kL3` share scales with 1 / uncore frequency, the rest with 1 / core frequency |
+| DRAM (`mf`): local DRAM, plus remote DRAM and other-node cache hits | `URJA_SLB_STALL_EVENT` | local share (`1−ρ`): `kD` scales with this socket's 1 / uncore frequency, the rest is fixed; remote share (`ρ`): `kR` scales with the mean of both sockets' 1 / uncore frequency, the rest is fixed |
+
+`kL3`, `kD` and `kR` (`URJA_SLB_L3_UNCORE_FRAC`, `URJA_SLB_DRAM_UNCORE_FRAC`, `URJA_SLB_REMOTE_UNCORE_FRAC`) were measured on persia with a pointer chase at pinned uncore frequencies (`helper-urja/uncore_latency_test.c`): at 2.3 GHz uncore an L3 hit takes 24.6 ns of which ~70% scales with uncore frequency, a local DRAM access 100.5 ns of which ~30% does, and a remote-socket DRAM access 151.4 ns of which ~37% does. `ρ` is the remote share of retired L3-miss loads (`URJA_SLB_REMOTE_LOADS_EVENT / URJA_SLB_MISS_LOADS_EVENT`); a hit in the other socket's cache costs about as much as local DRAM (427 vs 389 cycles at 4 GHz) and is counted as a DRAM-level stall, and it, like remote DRAM, crosses both sockets' meshes — so lowering one socket's uncore also slows the other socket's remote traffic. With sub-NUMA clustering (4 NUMA nodes on persia), "remote" also includes the same socket's other node, which makes this coupling conservative. A setting's time relative to the reference is `cf·(f_ref/f) + uf·((1−kL3)·f_ref/f + kL3·fu_ref/fu) + mf·[(1−ρ)·((1−kD) + kD·fu_ref/fu) + ρ·((1−kR) + kR·fu_ref·½(1/fu + 1/fu_other))]`, using the core frequency `f` the setting will actually *deliver*; the node's time is that of its slowest active socket. A socket with less than `URJA_SLB_MIN_DOMAIN_SHARE` of the cycles counts as idle for timing.
+
+**Delivered core frequency.** Requests are not what the cores run at. Measured on persia at 128 threads: requests up to 2.4 GHz are delivered exactly, anything from 2.8 GHz up is held at the all-core turbo limit of 2.79 GHz (about 2.43 GHz for AVX code), and the 205 W package power limit can lower it further. The controller measures delivered frequency every interval as `TOT_CYC / REF_CYC · base frequency`, learns each request's delivered/requested ratio, measures the all-core turbo limit during probes, and predicts the power-limited frequency at any uncore setting from its power model — so it sees that lowering uncore frequency frees package power for the cores.
+
+**Power model.** Per socket, `P_pkg(f, fu) = A(fu) + k·G(f)` with `A(fu) = a0 + a1·fu + a2·fu²` and `G(f) = b1·f + b3·f³` (GHz, W), fitted offline by `helper-urja/power_calib` (calibration loads `cpu`, `fma`, `mem`, `bw` and idle over a core × uncore grid at 128 threads; RMSE 6 W). The activity factor `k` is re-estimated every settled interval from the socket's measured RAPL package power, so it tracks how hard the running code drives the cores; DRAM power is taken as measured. The single factor under-predicts the uncore power of streaming code by about 25% (a per-workload uncore term fits to 2.3 W RMSE but needs a traffic signal online).
+
+**Decision.** For every candidate (core P-state × uncore P-state per socket; all combinations for up to two sockets) it predicts time `T` and power `P` (all packages + DRAM). Among candidates with `T ≤ (1 + BETA)·T_min` it picks the minimum of
+- `energy` (default): `T·P`.
+- `edp`: `T·(P + P_avg)`, where `P_avg` is the run's average power so far. Minimising this each interval is what minimises the run's total EDP (`d(E·T) = T·dE + E·dT`); minimising each interval's own `E·T` would not.
+
+If the winner beats the hardware default — `P_0` with uncore unrestricted (its highest P-state, below which the firmware still scales uncore on its own) — by less than `URJA_SLB_MIN_GAIN`, the default is kept. Firmware uncore scaling already picks close to what the model would for many codes (measured on NPB: 0.8 GHz for `ep`, 2.2–2.3 GHz for `mg` and `is`, 1.9 GHz for `cg`), so small predicted gains were within the model's error and turned into small losses.
+
+**Why EDP leaves little room on persia.** EDP = energy × time = power × time², so lowering core frequency improves EDP only if package power falls more than twice as fast (proportionally) as time rises. The calibration shows package power falling only 0.6–0.8 times as fast as core frequency near the top (static and uncore power are a large share), while NPB kernels' time rises ~0.36 times as fast, so only strongly latency-bound code gains. Energy alone gains whenever power falls faster than time rises.
+
+**Corrector and phases.** Probes run at startup and on each detected phase change: one interval at `P_0` with each socket's uncore left where it is (`STATUS: STARTUP`/`PHASE` → `PROBED`), measuring the corrector's baseline IPS and the all-core turbo limit. Probing at max uncore instead would measure a lower core frequency than the chosen uncore setting allows. On settled intervals, if the realized slowdown against that baseline exceeds the model's predicted slowdown for the current setting by more than `BETA · CORRECTOR_MARGIN`, the controller takes the single step up (core, or one socket's uncore) the model predicts buys the most time back (`STATUS: CORRECTED`). Each interval is compared with a running reference of the current phase: a phase change is a deviation of the stall fraction beyond `URJA_SLB_PHASE_STALL_THRESHOLD`, or of reference-projected IPS beyond a factor of `1 + URJA_SLB_PHASE_IPS_THRESHOLD`, that persists for `URJA_SLB_PHASE_PERSIST` intervals, at least `URJA_SLB_PHASE_HOLDOFF` intervals after the previous probe. (Comparing each interval only with the previous one fired 133 times in ~460 intervals on NPB `mg.D`.)
+
+**Counters and energy.** `URJA_PAPI_EVENTS` must include `PAPI_TOT_CYC`, `PAPI_TOT_INS`, the reference-cycles event, both stall events and both load events — 3 fixed plus 4 programmable counters, which is all a hyperthread has on Sapphire Rapids. The `slbdvfs` mode in `scripts/urja` builds this list automatically unless you've exported `URJA_PAPI_EVENTS` yourself. Package and DRAM energy come from URJA's RAPL monitor (`URJA_ENERGY_BACKEND=sysfs`); zones are mapped to sockets through `/sys/class/powercap/intel-rapl:N/name`. Events that can't be counted are logged once and left out (see `ThreadInfo`); after `URJA_SLB_WARMUP_INTERVALS` intervals the controller degrades gracefully, logging a `[WARN]` line for each case: without the DRAM-stall event it falls back to an IPC-deficit model with uncore held at max, without the beyond-L2 event it holds uncore at max, without reference cycles it assumes requested frequencies are delivered, and without RAPL energy the power model runs with `k = 1`.
+
+##### `URJA_SLB_STALL_EVENT` / `URJA_SLB_UNCORE_STALL_EVENT` / `URJA_SLB_REF_CYC_EVENT`
+- Description: PAPI names of the DRAM-stall, beyond-L2-stall and reference-cycles counters. The stall defaults are raw Sapphire Rapids encodings, because the installed PAPI has no named SPR core events and `PAPI_RES_STL` doesn't exist there: `MEMORY_ACTIVITY.STALLS_L3_MISS` (event `0x47`, umask `0x09`, cmask `9`) and `MEMORY_ACTIVITY.STALLS_L2_MISS` (event `0x47`, umask `0x05`, cmask `5`). Other microarchitectures need their own encodings.
+- Defaults: `perf_raw::r09000947` / `perf_raw::r05000547` / `ix86arch::UNHALTED_REFERENCE_CYCLES`
+
+##### `URJA_SLB_MISS_LOADS_EVENT` / `URJA_SLB_REMOTE_LOADS_EVENT`
+- Description: Retired loads that missed L3, and the subset served by another NUMA node (remote DRAM or another node's cache). Defaults are `MEM_LOAD_L3_MISS_RETIRED` (event `0xD3`) with umasks OR'ed: `0x0f` = local DRAM + remote DRAM + remote HITM + remote FWD, `0x0e` = the remote ones (verified on persia with `helper-urja/numa_counter_test.c`).
+- Defaults: `perf_raw::r0fd3` / `perf_raw::r0ed3`
+
+##### `URJA_SLB_CORE_PSTATES`
+- Description: Comma-separated list of core frequencies (in kHz), strictly descending from `P_0` (highest) to `P_n` (lowest). At least two states are required. It can include turbo frequencies; the controller learns what each one delivers. No default — hardware-specific.
+- Example: `export URJA_SLB_CORE_PSTATES=4000000,3900000,...,800000`
+
+##### `URJA_SLB_UNCORE_PSTATES`
+- Description: Comma-separated list of uncore frequencies (in kHz), strictly descending from highest to lowest. A single value disables uncore actuation (core-only mode). No default — hardware-specific.
+- Example: `export URJA_SLB_UNCORE_PSTATES=2300000,2200000,...,800000`
+
+##### `URJA_SLB_BETA`
+- Description: Maximum predicted slowdown, relative to the fastest candidate setting, that the controller may trade for energy or EDP.
+- Default: `0.05` (5%)
+
+##### `URJA_SLB_OBJECTIVE`
+- Description: What to minimise within the slowdown bound — `energy` (`T·P`) or `edp` (`T·(P + P_avg)`).
+- Default: `energy`
+
+##### `URJA_SLB_MIN_GAIN`
+- Description: Predicted improvement over the hardware default (`P_0`, uncore unrestricted) required before the controller departs from it.
+- Default: `0.02` (2%)
+
+##### `URJA_SLB_DRY_RUN`
+- Description: `1` runs all monitoring and decisions and logs them, but never writes a frequency — for measuring the controller's own overhead against an unmanaged run.
+- Default: `0`
+
+##### `URJA_SLB_PWR_UNCORE` / `URJA_SLB_PWR_CORE`
+- Description: Power model coefficients `a0,a1,a2` for `A(fu)` and `b1,b3` for `G(f)`. Re-fit on other machines with `helper-urja/power_calib/calib.sbatch` and `fit_power.py`.
+- Defaults (persia, in `scripts/urja`): `67.962,-8.001,10.292` / `22.5470,0.75792`
+
+##### `URJA_SLB_PKG_CAP_W`
+- Description: Package power limit per socket, in watts, used to predict power-limited core frequency.
+- Default: each package's RAPL `constraint_0_power_limit_uw` (205 W on persia)
+
+##### `URJA_SLB_L3_UNCORE_FRAC` / `URJA_SLB_DRAM_UNCORE_FRAC` / `URJA_SLB_REMOTE_UNCORE_FRAC`
+- Description: Shares of L3-hit, local-DRAM and remote latency that scale with 1 / uncore frequency, at the highest uncore P-state. Re-measure on other machines with `helper-urja/uncore_latency_test.c`.
+- Defaults: `0.7` / `0.3` / `0.37` (persia)
+
+##### `URJA_SLB_BASE_KHZ`
+- Description: Rate of the reference-cycles counter (the processor's base frequency), in kHz.
+- Default: read from `/sys/devices/system/cpu/cpu0/cpufreq/base_frequency` (2000000 on persia)
+
+##### `URJA_SLB_MIN_DOMAIN_SHARE`
+- Description: Share of all cycles below which a socket is treated as idle (ignored by the time prediction; its power still counts).
+- Default: `0.05`
+
+##### `URJA_SLB_EMA_ALPHA`
+- Description: Smoothing factor for each socket's moving averages of `cf`, `uf`, `mf`, `ρ`, the phase reference and the power-model activity factor (higher = more responsive). The time fractions reset on startup and on phase changes.
+- Default: `0.3`
+
+##### `URJA_SLB_IPC_MAX_REF`
+- Description: Reference peak IPC used only by the fallback IPC-deficit model (when the DRAM-stall event is unavailable).
+- Default: `4.0`
+
+##### `URJA_SLB_CORRECTOR_MARGIN`
+- Description: The corrector trips once realized slowdown exceeds the predicted slowdown by more than `BETA * CORRECTOR_MARGIN`.
+- Default: `0.5`
+
+##### `URJA_SLB_WARMUP_INTERVALS`
+- Description: Number of intervals to wait before concluding that a counter or the energy feed is unavailable.
+- Default: `3`
+
+##### `URJA_SLB_PHASE_IPS_THRESHOLD` / `URJA_SLB_PHASE_STALL_THRESHOLD`
+- Description: How far an interval must deviate from the current phase's running reference to count toward a phase change. Each detected change costs one probe interval at `P_0` (see `PHASES:` in the log).
+- Defaults: `0.3` / `0.15`
+
+##### `URJA_SLB_PHASE_PERSIST` / `URJA_SLB_PHASE_HOLDOFF`
+- Description: Consecutive deviating intervals needed for a phase change, and the minimum number of intervals between probes.
+- Defaults: `2` / `10`
+
+> The observation interval is `URJA_INTERVAL_MS`, shared with the other loggers. As with every other URJA policy, `CpuManager::setGovernor()` is a no-op stub — URJA only ever writes `scaling_max_freq`/uncore `max_freq_khz`, it never touches the cpufreq governor itself. Pin the `performance` governor with the full hardware frequency range yourself before running `slbdvfs` (e.g. `cpupower frequency-set -g performance -d <min> -u <max>`), or its frequency writes won't be honored as a hard ceiling under `powersave`/`ondemand`.
 
 ## Set perf_event_paranoid
 

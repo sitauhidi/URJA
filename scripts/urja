@@ -8,7 +8,7 @@
 # Usage:
 #   urja [mode] [--] <command> [args...]
 #
-# Modes: stdio, file, csv (default), naive, trident, fsllcm
+# Modes: stdio, file, csv (default), naive, trident, fsllcm, slbdvfs
 #
 # In csv mode, output filenames are generated automatically (in the current
 # directory, tagged with the command name, a timestamp and the PID) unless
@@ -29,7 +29,7 @@ set -e
 URJA_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LIB_PATH="$URJA_SCRIPT_DIR/../build/bin/liburja.so"
 
-MODES="stdio file csv naive trident fsllcm"
+MODES="stdio file csv naive trident fsllcm slbdvfs"
 
 if [ ! -f "$LIB_PATH" ]; then
     echo "[URJA][ERROR] Dynamic library not found at $LIB_PATH" >&2
@@ -49,6 +49,12 @@ if [ $# -eq 0 ]; then
     exit 1
 fi
 
+# Captured before the generic default below is applied, so mode-specific
+# blocks (e.g. slbdvfs) can tell whether the caller explicitly set
+# URJA_PAPI_EVENTS themselves vs. it being about to fall back to the generic
+# 3-counter default -- otherwise a mode-specific "${URJA_PAPI_EVENTS:-...}"
+# would always be a no-op, since this line already made it non-empty.
+_URJA_PAPI_EVENTS_PRESET="${URJA_PAPI_EVENTS:-}"
 export URJA_PAPI_EVENTS="${URJA_PAPI_EVENTS:-PAPI_TOT_CYC,PAPI_TOT_INS,PAPI_L3_TCM}"
 export URJA_INTERVAL_MS="${URJA_INTERVAL_MS:-500}"
 export URJA_ENERGY_BACKEND="${URJA_ENERGY_BACKEND:-sysfs}"
@@ -115,6 +121,56 @@ case "$MODE" in
     echo "[URJA][ENV] FSLLCMController configuration loaded."
     echo "  PSTATES: $URJA_FSLLCM_PSTATES"
     echo "  MAX: $URJA_FSLLCM_MAX"
+    ;;
+
+  slbdvfs)
+    # Defaults are Sapphire Rapids raw encodings (this PAPI build has no named
+    # SPR core events): MEMORY_ACTIVITY.STALLS_L3_MISS (DRAM stalls),
+    # MEMORY_ACTIVITY.STALLS_L2_MISS (all beyond-L2 stalls), and
+    # MEM_LOAD_L3_MISS_RETIRED with umasks 0x0f (all L3-miss loads) / 0x0e
+    # (the remote ones). With the 3 fixed counters (cycles, instructions,
+    # reference cycles) this uses all 4 programmable counters per hyperthread.
+    export URJA_SLB_STALL_EVENT="${URJA_SLB_STALL_EVENT:-perf_raw::r09000947}"
+    export URJA_SLB_UNCORE_STALL_EVENT="${URJA_SLB_UNCORE_STALL_EVENT:-perf_raw::r05000547}"
+    export URJA_SLB_REF_CYC_EVENT="${URJA_SLB_REF_CYC_EVENT:-ix86arch::UNHALTED_REFERENCE_CYCLES}"
+    export URJA_SLB_MISS_LOADS_EVENT="${URJA_SLB_MISS_LOADS_EVENT:-perf_raw::r0fd3}"
+    export URJA_SLB_REMOTE_LOADS_EVENT="${URJA_SLB_REMOTE_LOADS_EVENT:-perf_raw::r0ed3}"
+    if [ -z "$_URJA_PAPI_EVENTS_PRESET" ]; then
+      export URJA_PAPI_EVENTS="PAPI_TOT_CYC,PAPI_TOT_INS,${URJA_SLB_REF_CYC_EVENT},${URJA_SLB_STALL_EVENT},${URJA_SLB_UNCORE_STALL_EVENT},${URJA_SLB_MISS_LOADS_EVENT},${URJA_SLB_REMOTE_LOADS_EVENT}"
+    fi
+    export URJA_SLB_CORE_PSTATES="${URJA_SLB_CORE_PSTATES:?URJA_SLB_CORE_PSTATES must be set, e.g. 3900000,...,900000 (P_0 highest .. P_n lowest, kHz)}"
+    export URJA_SLB_UNCORE_PSTATES="${URJA_SLB_UNCORE_PSTATES:?URJA_SLB_UNCORE_PSTATES must be set, e.g. 2400000,1000000 (P_0 highest .. P_n lowest, kHz)}"
+    export URJA_SLB_BETA="${URJA_SLB_BETA:-0.05}"
+    export URJA_SLB_OBJECTIVE="${URJA_SLB_OBJECTIVE:-energy}"
+    export URJA_SLB_MIN_GAIN="${URJA_SLB_MIN_GAIN:-0.02}"
+    export URJA_SLB_DRY_RUN="${URJA_SLB_DRY_RUN:-0}"
+    # Per-socket package power model P = A(fu) + k*G(f), fitted on persia by
+    # helper-urja/power_calib/fit_power.py (GHz -> W). Re-fit on other machines.
+    export URJA_SLB_PWR_UNCORE="${URJA_SLB_PWR_UNCORE:-67.962,-8.001,10.292}"
+    export URJA_SLB_PWR_CORE="${URJA_SLB_PWR_CORE:-22.5470,0.75792}"
+    export URJA_SLB_MIN_DOMAIN_SHARE="${URJA_SLB_MIN_DOMAIN_SHARE:-0.05}"
+    # Shares of latency that scale with uncore frequency, measured on persia
+    # with helper-urja/uncore_latency_test.c.
+    export URJA_SLB_L3_UNCORE_FRAC="${URJA_SLB_L3_UNCORE_FRAC:-0.7}"
+    export URJA_SLB_DRAM_UNCORE_FRAC="${URJA_SLB_DRAM_UNCORE_FRAC:-0.3}"
+    export URJA_SLB_REMOTE_UNCORE_FRAC="${URJA_SLB_REMOTE_UNCORE_FRAC:-0.37}"
+    export URJA_SLB_EMA_ALPHA="${URJA_SLB_EMA_ALPHA:-0.3}"
+    export URJA_SLB_IPC_MAX_REF="${URJA_SLB_IPC_MAX_REF:-4.0}"
+    export URJA_SLB_CORRECTOR_MARGIN="${URJA_SLB_CORRECTOR_MARGIN:-0.5}"
+    export URJA_SLB_WARMUP_INTERVALS="${URJA_SLB_WARMUP_INTERVALS:-3}"
+    export URJA_SLB_PHASE_IPS_THRESHOLD="${URJA_SLB_PHASE_IPS_THRESHOLD:-0.3}"
+    export URJA_SLB_PHASE_STALL_THRESHOLD="${URJA_SLB_PHASE_STALL_THRESHOLD:-0.15}"
+    export URJA_SLB_PHASE_PERSIST="${URJA_SLB_PHASE_PERSIST:-2}"
+    export URJA_SLB_PHASE_HOLDOFF="${URJA_SLB_PHASE_HOLDOFF:-10}"
+    echo "[URJA][ENV] SLBDVFSController configuration loaded."
+    echo "  CORE_PSTATES: $URJA_SLB_CORE_PSTATES"
+    echo "  UNCORE_PSTATES: $URJA_SLB_UNCORE_PSTATES"
+    echo "  BETA: $URJA_SLB_BETA  OBJECTIVE: $URJA_SLB_OBJECTIVE  MIN_GAIN: $URJA_SLB_MIN_GAIN  DRY_RUN: $URJA_SLB_DRY_RUN"
+    echo "  PWR_UNCORE: $URJA_SLB_PWR_UNCORE  PWR_CORE: $URJA_SLB_PWR_CORE"
+    echo "  L3/DRAM/REMOTE_UNCORE_FRAC: $URJA_SLB_L3_UNCORE_FRAC/$URJA_SLB_DRAM_UNCORE_FRAC/$URJA_SLB_REMOTE_UNCORE_FRAC  MIN_DOMAIN_SHARE: $URJA_SLB_MIN_DOMAIN_SHARE"
+    echo "  EMA_ALPHA: $URJA_SLB_EMA_ALPHA  IPC_MAX_REF: $URJA_SLB_IPC_MAX_REF  CORRECTOR_MARGIN: $URJA_SLB_CORRECTOR_MARGIN"
+    echo "  PHASE_IPS/STALL_THRESHOLD: $URJA_SLB_PHASE_IPS_THRESHOLD/$URJA_SLB_PHASE_STALL_THRESHOLD  PHASE_PERSIST: $URJA_SLB_PHASE_PERSIST  PHASE_HOLDOFF: $URJA_SLB_PHASE_HOLDOFF"
+    echo "  PAPI_EVENTS: $URJA_PAPI_EVENTS"
     ;;
 
   *)

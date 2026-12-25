@@ -6,6 +6,7 @@
 #include "NaiveController.hpp"
 #include "TridentController.hpp"
 #include "FSLLCMController.hpp"
+#include "SLBDVFSController.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -44,6 +45,8 @@ void LoggerManager::initialize() {
         logger_ = std::make_unique<TridentController>();
     } else if (mode && strcmp(mode, "fsllcm") == 0) {
         logger_ = std::make_unique<FSLLCMController>();
+    } else if (mode && strcmp(mode, "slbdvfs") == 0) {
+        logger_ = std::make_unique<SLBDVFSController>();
     } else {
         printf("[URJA][ERROR] URJA_LOGGER not set. Using 'stdio'.\n");
         logger_ = std::make_unique<StdioLogger>();
